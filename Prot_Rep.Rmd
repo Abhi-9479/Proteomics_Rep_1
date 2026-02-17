@@ -1,0 +1,655 @@
+---
+title: "Replication: Integrated Liver and Plasma Proteomics in ob/ob vs WT (Perseus-style downstream)"
+author: "Abhyuday Singh Parihar"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: readable
+params:
+  xlsx: "/restricted/projectnb/zhangh/PersonalFolder/AbhyudaySinghParihar/snRNAseq_Temp/Prot_prj/mmc8.xlsx"
+  out_dir: "/restricted/projectnb/zhangh/PersonalFolder/AbhyudaySinghParihar/snRNAseq_Temp/Prot_prj"
+  S3_sheet: "Table_S3"
+  S5_sheet: "Table_S5"
+  liver_wt_n: 4
+  plasma_wt_n: 7
+  liver_min_cov: 3
+  plasma_min_cov: 4
+  impute_width: 0.3
+  impute_downshift: 1.8
+  fgsea_nperm: 10000
+  fgsea_minSize: 10
+  fgsea_maxSize: 500
+  label_top_concordant: 15
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 7,
+  fig.height = 5
+)
+
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(stringr)
+  library(tidyr)
+  library(ggplot2)
+  library(readr)
+  library(fgsea)
+  library(msigdbr)
+  library(ggrepel)
+})
+
+xlsx   <- params$xlsx
+out_dir <- params$out_dir
+
+# Output structure (GitHub-friendly)
+dir.create(file.path(out_dir, "results"), recursive = TRUE, showWarnings = FALSE)
+dir.create(file.path(out_dir, "results", "figures"), recursive = TRUE, showWarnings = FALSE)
+dir.create(file.path(out_dir, "results", "tables"), recursive = TRUE, showWarnings = FALSE)
+
+fig_dir <- file.path(out_dir, "results", "figures")
+tab_dir <- file.path(out_dir, "results", "tables")
+
+S3_name <- params$S3_sheet
+S5_name <- params$S5_sheet
+```
+
+# 1. Overview
+
+This report replicates the **downstream Perseus-style** analysis steps for ob/ob vs WT proteomics using the paper’s supplementary tables (**S3 liver**, **S5 plasma**). We:
+
+* apply coverage filtering (paper rules),
+* perform Perseus-style left-shifted Gaussian imputation (if NAs exist),
+* visualize PCA (liver + plasma),
+* generate volcano plots and DE tables using the **paper-reported t-test/FDR columns**,
+* compute 1D enrichment (GSEA-like) with **KEGG legacy** and **GO:CC**,
+* integrate liver and plasma fold-changes with concordant gene list.
+
+# 2. Load Supplement Tables (S3 liver, S5 plasma)
+
+In this step, I load the liver S3 and plasma S5 supplementary tables directly from the mmc8 Excel workbook. I print basic dimensions to confirm that tables were read correctly and then define the expected sample columns for WT and ob/ob groups in each tissue based on the naming conventions used in the supplement. Finally, I run sanity checks to ensure all sample columns are present; this prevents silent failures later in the pipeline and confirms that per-sample quantitative intensities are available for QC steps like PCA.
+
+```{r load-data}
+s3 <- readxl::read_excel(xlsx, sheet = S3_name)
+s5 <- readxl::read_excel(xlsx, sheet = S5_name)
+
+cat("Loaded S3 rows:", nrow(s3), "cols:", ncol(s3), "\n")
+cat("Loaded S5 rows:", nrow(s5), "cols:", ncol(s5), "\n")
+
+# sample columns expected from your sheets
+s3_wt <- paste0("TPA_WT", 1:4)
+s3_ob <- paste0("TPA_ob", 1:4)
+
+s5_wt <- paste0("WT", 1:7)
+s5_ob <- paste0("Ob", 1:7)
+
+# sanity checks
+stopifnot(all(s3_wt %in% names(s3)), all(s3_ob %in% names(s3)))
+stopifnot(all(s5_wt %in% names(s5)), all(s5_ob %in% names(s5)))
+```
+
+# 3. Step 2 (Per paper): Coverage filtering
+
+Paper-like rules:
+
+* **Liver:** keep proteins with ≥3/4 values in at least one group (WT or ob/ob)
+* **Plasma:** keep proteins with ≥4/7 values in at least one group
+
+```{r filter-coverage}
+keep_by_coverage <- function(df, wt_cols, ob_cols, min_wt, min_ob) {
+  wt_ok <- rowSums(!is.na(as.matrix(df[, wt_cols]))) >= min_wt
+  ob_ok <- rowSums(!is.na(as.matrix(df[, ob_cols]))) >= min_ob
+  df[wt_ok | ob_ok, ]
+}
+
+s3_f <- keep_by_coverage(s3, s3_wt, s3_ob, min_wt = params$liver_min_cov, min_ob = params$liver_min_cov)
+s5_f <- keep_by_coverage(s5, s5_wt, s5_ob, min_wt = params$plasma_min_cov, min_ob = params$plasma_min_cov)
+
+cat("After filtering S3:", nrow(s3_f), "\n")
+cat("After filtering S5:", nrow(s5_f), "\n")
+```
+
+# 4. Step 3: Perseus-style imputation (width 0.3, downshift 1.8)
+
+Perseus “left-shifted Gaussian” imputation replaces missing values (NA) in each sample column by draws from:
+
+* mean = (column mean) − downshift × (column SD)
+* sd   = width × (column SD)
+
+If there are **no NAs**, this step is effectively a no-op.
+
+```{r impute}
+perseus_impute <- function(mat, width = 0.3, downshift = 1.8, seed = 1) {
+  set.seed(seed)
+  mat <- as.matrix(mat)
+  for (j in seq_len(ncol(mat))) {
+    x <- mat[, j]
+    mu <- mean(x, na.rm = TRUE)
+    sdv <- sd(x, na.rm = TRUE)
+    if (!is.finite(mu) || !is.finite(sdv) || sdv == 0) next
+    miss <- which(is.na(x))
+    if (length(miss) == 0) next
+    mat[miss, j] <- rnorm(length(miss), mean = mu - downshift * sdv, sd = width * sdv)
+  }
+  mat
+}
+
+s3_mat <- s3_f[, c(s3_wt, s3_ob)]
+s5_mat <- s5_f[, c(s5_wt, s5_ob)]
+
+na_s3_before <- sum(is.na(as.matrix(s3_mat)))
+na_s5_before <- sum(is.na(as.matrix(s5_mat)))
+
+s3_imp <- perseus_impute(s3_mat, width = params$impute_width, downshift = params$impute_downshift, seed = 1)
+s5_imp <- perseus_impute(s5_mat, width = params$impute_width, downshift = params$impute_downshift, seed = 2)
+
+na_s3_after <- sum(is.na(s3_imp))
+na_s5_after <- sum(is.na(s5_imp))
+
+cat("Liver NAs before:", na_s3_before, "after:", na_s3_after, "\n")
+cat("Plasma NAs before:", na_s5_before, "after:", na_s5_after, "\n")
+```
+
+# 5. Step 4: PCA (liver + plasma)
+The liver PCA shows a clear separation between WT and ob samples, indicating that genotype is the dominant source of variation in the liver proteome. Most WT replicates cluster closely together, and most ob replicates also group, which supports good within group consistency. One WT sample (TPA_WT4) appears shifted mainly along PC2 relative to the other WT samples, suggesting either normal biological variability or a mild technical difference for that replicate. Importantly, despite that one shifted WT, the overall WT vs ob/ob separation remains strong, so the main biological signal reported in the paper is reproduced and not driven by a single outlier.
+
+The plasma PCA shows an even cleaner structure: WT samples group on one side of PC1 and ob samples group on the other, with minimal overlap. This indicates that obesity produces a consistent, systemic shift in the circulating proteome that is detectable across multiple mice. A few samples show modest spread along PC2 within each group, but the dominant pattern is still the robust group-level separation, which supports moving forward with differential abundance and enrichment analyses using these samples as-is.
+
+
+
+```{r pca}
+plot_pca <- function(mat, wt_n, title, out_png) {
+  grp <- factor(c(rep("WT", wt_n), rep("obob", ncol(mat) - wt_n)), levels = c("WT","obob"))
+  pca <- prcomp(t(mat), center = TRUE, scale. = FALSE)
+  var <- (pca$sdev^2) / sum(pca$sdev^2)
+  df <- data.frame(
+    PC1 = pca$x[,1],
+    PC2 = pca$x[,2],
+    group = grp,
+    sample = colnames(mat)
+  )
+  p <- ggplot(df, aes(PC1, PC2, color = group, label = sample)) +
+    geom_point(size = 3) +
+    ggrepel::geom_text_repel(size = 3, max.overlaps = 50) +
+    theme_bw() +
+    ggtitle(title) +
+    xlab(paste0("PC1 (", round(100*var[1], 1), "%)")) +
+    ylab(paste0("PC2 (", round(100*var[2], 1), "%)"))
+  ggsave(out_png, p, width = 7, height = 5, dpi = 220)
+  list(plot = p, pca = pca)
+}
+
+pca_liver <- plot_pca(
+  s3_imp, wt_n = params$liver_wt_n,
+  title = "PCA: Liver (S3) after Perseus-style imputation",
+  out_png = file.path(fig_dir, "PCA_liver.png")
+)
+
+pca_plasma <- plot_pca(
+  s5_imp, wt_n = params$plasma_wt_n,
+  title = "PCA: Plasma (S5) after Perseus-style imputation",
+  out_png = file.path(fig_dir, "PCA_plasma.png")
+)
+
+pca_liver$plot
+pca_plasma$plot
+```
+
+## 5.1 Optional QC: liver outlier diagnostics
+
+```{r pca-qc-liver}
+pca_l <- pca_liver$pca
+sort(pca_l$x[,1])
+sort(pca_l$x[,2])
+
+cor_l <- cor(s3_imp, use = "pairwise.complete.obs")
+round(cor_l, 3)
+```
+
+# 6. Step 5: Differential abundance (using paper-reported t-test + FDR columns)
+
+We use the statistics already present in S3/S5:
+
+* log2FC (“Difference” column),
+* -log10(p),
+* q-value (permutation-based FDR),
+* “Significant” (+) flag.
+
+This is the closest “exact replication” of their reported DE calls.
+
+```{r de-tables}
+# Liver results table (S3)
+s3_res <- s3_f %>%
+  transmute(
+    protein_id = `Protein IDs`,
+    gene       = `Gene names`,
+    log2FC     = `Student's T-test Difference ob_lean`,
+    neglog10p  = `-Log Student's T-test p-value ob_lean`,
+    qvalue     = `Student's T-test q-value ob_lean`,
+    significant = (`Student's T-test Significant ob_lean` == "+")
+  ) %>%
+  mutate(
+    p_value = 10^(-neglog10p),
+    FDR = qvalue
+  )
+
+# Plasma results table (S5)
+s5_res <- s5_f %>%
+  transmute(
+    protein_id = `PG.ProteinAccessions`,
+    gene       = `PG.Genes`,
+    desc       = `PG.ProteinDescriptions`,
+    log2FC     = `Student's T-test Difference Ob_WT`,
+    neglog10p  = `-Log Student's T-test p-value Ob_WT`,
+    qvalue     = `Student's T-test q-value Ob_WT`,
+    significant = (`Student's T-test Significant Ob_WT` == "+")
+  ) %>%
+  mutate(
+    p_value = 10^(-neglog10p),
+    FDR = qvalue
+  )
+
+# Save
+write_csv(s3_res, file.path(tab_dir, "Liver_S3_DE_full.csv"))
+write_csv(s5_res, file.path(tab_dir, "Plasma_S5_DE_full.csv"))
+
+s3_sig <- s3_res %>% filter(FDR < 0.05)
+s5_sig <- s5_res %>% filter(FDR < 0.05)
+
+write_csv(s3_sig, file.path(tab_dir, "Liver_S3_DE_FDR0.05.csv"))
+write_csv(s5_sig, file.path(tab_dir, "Plasma_S5_DE_FDR0.05.csv"))
+
+cat("Liver significant (FDR<0.05):", nrow(s3_sig), "\n")
+cat("Plasma significant (FDR<0.05):", nrow(s5_sig), "\n")
+```
+
+## 6.1 Volcano plots (with thresholds)
+
+
+This liver volcano shows many proteins significantly altered in ob/ob vs WT (teal = FDR < 0.05). The dashed lines mark typical effect-size and p-value cutoffs, and most strong signals sit well beyond them, so the liver phenotype is pretty robust.The labeled top hits give you talking points: Gpx4, Nqo1, Cbr3 suggest oxidative stress / detox and redox changes; Osbpl3 points toward lipid handling; and Hspb1/Alpl2 reflect broader stress/response and remodeling. Overall it matches the paper’s theme that obesity drives a major metabolic and stress-response shift in liver.
+
+For Plasma The labeled plot just makes the strongest signals easy to discuss. Apoa4/Aldob are prominent on the upregulated side (metabolic/lipid-linked signals), while C8b and others highlight additional strong changes. Together, these top hits match the paper’s idea that obesity alters plasma proteins through metabolic and immune/complement-related effects.
+
+We show:
+
+* vertical lines at log2FC = ±1 (2-fold),
+* horizontal line at p = 0.05 (visual guide),
+* highlight points by FDR < 0.05 (actual significance criterion).
+
+```{r volcano}
+library(dplyr)
+library(ggrepel)
+
+fc_thr <- 1
+p_thr <- 0.05
+y_thr <- -log10(p_thr)
+
+plot_volcano_top6 <- function(df, title, out_png, top_n = 6, gene_col = "gene") {
+  df2 <- df %>%
+    mutate(gene_lab = .data[[gene_col]]) %>%
+    mutate(gene_lab = ifelse(is.na(gene_lab) | gene_lab == "", NA, as.character(gene_lab)))
+
+  # pick top genes by significance (highest -log10(p))
+  top_df <- df2 %>%
+    filter(!is.na(gene_lab)) %>%
+    arrange(desc(neglog10p)) %>%
+    slice_head(n = top_n)
+
+  p <- ggplot(df2, aes(x = log2FC, y = neglog10p)) +
+    geom_point(aes(color = FDR < 0.05), alpha = 0.8, size = 1.2) +
+    geom_vline(xintercept = c(-fc_thr, fc_thr), linetype = "dashed", alpha = 0.6) +
+    geom_hline(yintercept = y_thr, linetype = "dashed", alpha = 0.6) +
+    ggrepel::geom_text_repel(
+      data = top_df,
+      aes(label = gene_lab),
+      size = 3,
+      max.overlaps = 50,
+      box.padding = 0.3,
+      point.padding = 0.2
+    ) +
+    theme_bw() +
+    ggtitle(title) +
+    xlab("log2FC (ob/ob - WT)") +
+    ylab("-log10(p)") +
+    labs(color = "FDR < 0.05")
+
+  ggsave(out_png, p, width = 7, height = 5, dpi = 220)
+  p
+}
+
+# Liver volcano with top 6 labels
+p_liver_vol_top6 <- plot_volcano_top6(
+  s3_res,
+  "Volcano: Liver (S3 paper stats) + top 6 genes",
+  file.path(fig_dir, "Volcano_liver_S3_thresholds_top6.png"),
+  top_n = 6,
+  gene_col = "gene"
+)
+
+# Plasma volcano with top 6 labels
+p_plasma_vol_top6 <- plot_volcano_top6(
+  s5_res,
+  "Volcano: Plasma (S5 paper stats) + top 6 genes",
+  file.path(fig_dir, "Volcano_plasma_S5_thresholds_top6.png"),
+  top_n = 6,
+  gene_col = "gene"
+)
+
+p_liver_vol_top6
+p_plasma_vol_top6
+
+```
+
+# 7. Step 6: 1D enrichment (recomputed) using fgsea + KEGG legacy + GO:CC
+
+We compute ranked enrichment using gene-level ranks from log2FC. This mirrors the “one-dimensional enrichment” concept.
+
+## 7.1 Build ranked gene lists
+
+```{r ranks}
+# Liver ranks
+liver_rank <- s3_res %>%
+  filter(!is.na(gene), gene != "") %>%
+  mutate(gene = str_trim(gene)) %>%
+  group_by(gene) %>%
+  summarize(score = median(log2FC, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(score))
+
+ranks_liver <- liver_rank$score
+names(ranks_liver) <- liver_rank$gene
+ranks_liver <- sort(ranks_liver, decreasing = TRUE)
+
+# Plasma ranks (split multi-gene entries)
+plasma_rank <- s5_res %>%
+  filter(!is.na(gene), gene != "") %>%
+  mutate(gene = str_replace_all(gene, ",", ";")) %>%
+  tidyr::separate_rows(gene, sep = ";") %>%
+  mutate(gene = str_trim(gene)) %>%
+  filter(gene != "") %>%
+  group_by(gene) %>%
+  summarize(score = median(log2FC, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(score))
+
+ranks_plasma <- plasma_rank$score
+names(ranks_plasma) <- plasma_rank$gene
+ranks_plasma <- sort(ranks_plasma, decreasing = TRUE)
+
+cat("Ranked liver genes:", length(ranks_liver), "\n")
+cat("Ranked plasma genes:", length(ranks_plasma), "\n")
+```
+
+## 7.2 Gene sets (KEGG legacy + GO:CC)
+
+```{r genesets}
+kegg_mm_legacy <- msigdbr(species = "Mus musculus", collection = "C2", subcollection = "CP:KEGG_LEGACY") %>%
+  select(gs_name, gene_symbol)
+
+kegg_sets <- split(kegg_mm_legacy$gene_symbol, kegg_mm_legacy$gs_name)
+
+gocc_mm <- msigdbr(species = "Mus musculus", collection = "C5", subcollection = "GO:CC") %>%
+  select(gs_name, gene_symbol)
+
+gocc_sets <- split(gocc_mm$gene_symbol, gocc_mm$gs_name)
+
+cat("KEGG legacy sets:", length(kegg_sets), "\n")
+cat("GO:CC sets:", length(gocc_sets), "\n")
+```
+
+## 7.3 Run fgsea + save tables
+
+```{r fgsea-run}
+set.seed(1)
+fg_liver_kegg <- fgsea(
+  pathways = kegg_sets, stats = ranks_liver,
+  minSize = params$fgsea_minSize, maxSize = params$fgsea_maxSize, nperm = params$fgsea_nperm
+) %>% arrange(padj)
+
+set.seed(2)
+fg_liver_gocc <- fgsea(
+  pathways = gocc_sets, stats = ranks_liver,
+  minSize = params$fgsea_minSize, maxSize = params$fgsea_maxSize, nperm = params$fgsea_nperm
+) %>% arrange(padj)
+
+set.seed(3)
+fg_plasma_kegg <- fgsea(
+  pathways = kegg_sets, stats = ranks_plasma,
+  minSize = params$fgsea_minSize, maxSize = params$fgsea_maxSize, nperm = params$fgsea_nperm
+) %>% arrange(padj)
+
+collapse_leadingEdge <- function(df) {
+  df %>%
+    mutate(leadingEdge = if ("leadingEdge" %in% names(.))
+      vapply(leadingEdge, function(x) paste(x, collapse = ";"), character(1))
+      else leadingEdge
+    )
+}
+
+fg_liver_kegg_out  <- collapse_leadingEdge(fg_liver_kegg)
+fg_liver_gocc_out  <- collapse_leadingEdge(fg_liver_gocc)
+fg_plasma_kegg_out <- collapse_leadingEdge(fg_plasma_kegg)
+
+write.csv(fg_liver_kegg_out,  file.path(tab_dir, "Enrichment_Liver_KEGG_LEGACY_fgsea.csv"),  row.names = FALSE)
+write.csv(fg_liver_gocc_out,  file.path(tab_dir, "Enrichment_Liver_GOCC_fgsea.csv"),         row.names = FALSE)
+write.csv(fg_plasma_kegg_out, file.path(tab_dir, "Enrichment_Plasma_KEGG_LEGACY_fgsea.csv"), row.names = FALSE)
+
+
+
+```
+
+## 7.4 Dotplots (top 20)
+
+Liver GO:CC
+
+Positive NES terms emphasize extracellular structure and microbody compartments, suggesting coordinated changes in liver structural and organelle biology. Negative NES terms include ribosome spliceosome related complexes, pointing to a relative shift away from core translation RNA processing signals in the opposite direction.
+
+Liver KEGG legacy 
+
+The strongest positive NES pathways include peroxisome, ECM receptor interaction or focal adhesion, and lipid metabolism ( unsaturated fatty acid biosynthesis, glutathione metabolism), which fits obesity-driven rewiring of fatty-acid handling and oxidative stress. Negative NES includes spliceosome, again suggesting a bidirectional metabolism/ECM up vs housekeeping RNA/protein synthesis down pattern.
+
+Plasma KEGG legacy 
+
+Plasma shows a mix of immune and metabolic themes: proteasome and antigen processing presentation trend positive NES, while coagulation cascades (and some immune-associated sets) appear on the negative NES side. Net message: systemic remodeling is visible in circulation, with immune or proteostasis pathways prominently represented, but not all immune modules move in the same direction.
+
+```{r fgsea-dotplots}
+plot_fgsea_dot <- function(fg, title, out_png, top_n = 20) {
+  dd <- fg %>%
+    filter(!is.na(padj)) %>%
+    arrange(padj) %>%
+    slice_head(n = top_n) %>%
+    mutate(term = pathway %>%
+             str_replace("^KEGG_", "") %>%
+             str_replace("^GOCC_", "") %>%
+             str_replace_all("_", " "),
+           term = factor(term, levels = rev(term)),
+           neglog10 = -log10(padj))
+
+  p <- ggplot(dd, aes(x = NES, y = term)) +
+    geom_point(aes(size = size, alpha = neglog10)) +
+    theme_bw() +
+    ggtitle(title) +
+    ylab(NULL)
+
+  ggsave(out_png, p, width = 9, height = 6, dpi = 220)
+  p
+}
+
+p_kegg_liver <- plot_fgsea_dot(fg_liver_kegg, "Liver KEGG legacy (1D enrichment, fgsea)",
+                               file.path(fig_dir, "Enrichment_dotplot_Liver_KEGG_LEGACY.png"))
+
+p_gocc_liver <- plot_fgsea_dot(fg_liver_gocc, "Liver GO:CC (1D enrichment, fgsea)",
+                               file.path(fig_dir, "Enrichment_dotplot_Liver_GOCC.png"))
+
+p_kegg_plasma <- plot_fgsea_dot(fg_plasma_kegg, "Plasma KEGG legacy (1D enrichment, fgsea)",
+                                file.path(fig_dir, "Enrichment_dotplot_Plasma_KEGG_LEGACY.png"))
+
+p_kegg_liver
+p_gocc_liver
+p_kegg_plasma
+```
+
+# 8. Step 7: Liver–plasma integration (overlap + concordant list)
+
+We integrate at **gene-level**:
+
+* summarize liver and plasma per gene (median log2FC; minimum FDR across entries),
+* merge genes present in both,
+* define concordant if FDR<0.05 in both and same sign.
+
+```{r integration}
+liver_gene <- s3_res %>%
+  filter(!is.na(gene), gene != "") %>%
+  mutate(gene = str_trim(gene)) %>%
+  group_by(gene) %>%
+  summarize(
+    log2FC_liver = median(log2FC, na.rm = TRUE),
+    FDR_liver    = min(FDR, na.rm = TRUE),
+    p_liver      = min(p_value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+plasma_gene <- s5_res %>%
+  filter(!is.na(gene), gene != "") %>%
+  mutate(gene = str_replace_all(gene, ",", ";")) %>%
+  separate_rows(gene, sep = ";") %>%
+  mutate(gene = str_trim(gene)) %>%
+  filter(gene != "") %>%
+  group_by(gene) %>%
+  summarize(
+    log2FC_plasma = median(log2FC, na.rm = TRUE),
+    FDR_plasma    = min(FDR, na.rm = TRUE),
+    p_plasma      = min(p_value, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+both <- inner_join(liver_gene, plasma_gene, by = "gene") %>%
+  mutate(
+    concordant = (FDR_liver < 0.05 & FDR_plasma < 0.05 & sign(log2FC_liver) == sign(log2FC_plasma)),
+    direction = case_when(
+      concordant & log2FC_liver > 0 ~ "Up in both",
+      concordant & log2FC_liver < 0 ~ "Down in both",
+      TRUE ~ "Not concordant"
+    )
+  )
+
+cat("Genes in both liver+plasma:", nrow(both), "\n")
+print(table(both$direction))
+
+write.csv(both, file.path(tab_dir, "Liver_Plasma_overlap_genelevel.csv"), row.names = FALSE)
+
+both_conc <- both %>% filter(concordant)
+write.csv(both_conc, file.path(tab_dir, "Concordant_genes_FDR0.05_both.csv"), row.names = FALSE)
+```
+
+## 8.1 Scatter plot + labeled top concordant genes
+
+
+Most shared genes cluster near the origin, and the summary (7 down, 17 up, many not concordant) matches that: global concordance is limited, but a focused subset shows consistent direction across tissues. The labeled concordant genes (lipid-handling/secreted candidates) are exactly the kind of liver-to-blood signals the paper’s cross-tissue framing is aiming to surface.
+```{r scatter}
+p_scatter <- ggplot(both, aes(x = log2FC_liver, y = log2FC_plasma)) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.5) +
+  geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.5) +
+  geom_point(aes(color = direction), alpha = 0.85, size = 1.8) +
+  theme_bw() +
+  xlab("Liver log2FC (ob/ob - WT)") +
+  ylab("Plasma log2FC (ob/ob - WT)") +
+  ggtitle("Liver vs Plasma log2FC (concordant genes highlighted)")
+
+ggsave(file.path(fig_dir, "Scatter_Liver_vs_Plasma_log2FC_concordant.png"),
+       p_scatter, width = 7, height = 5.5, dpi = 220)
+
+p_scatter
+
+# Label top concordant hits
+top_lab <- both_conc %>%
+  mutate(score = abs(log2FC_liver) + abs(log2FC_plasma)) %>%
+  arrange(desc(score)) %>%
+  slice_head(n = params$label_top_concordant)
+
+p_scatter_lab <- p_scatter +
+  ggrepel::geom_text_repel(
+    data = top_lab, aes(label = gene),
+    size = 3, max.overlaps = 50
+  )
+
+ggsave(file.path(fig_dir, "Scatter_Liver_vs_Plasma_log2FC_concordant_labeled.png"),
+       p_scatter_lab, width = 8.5, height = 6, dpi = 220)
+
+p_scatter_lab
+```
+
+## 8.2 Candidate hepatokines: flag extracellular/secreted-like by GO:CC keywords
+
+```{r}
+# build a map of GO:CC terms per gene using the msigdbr GOCC set you already loaded (gocc_mm)
+# gocc_mm columns: gs_name (GOCC term), gene_symbol
+
+gocc_by_gene <- gocc_mm %>%
+  group_by(gene_symbol) %>%
+  summarize(gocc_terms = paste(unique(gs_name), collapse = ";"), .groups = "drop")
+
+# keywords that often indicate secreted/extracellular/localization
+ext_keywords <- c(
+  "EXTRACELLULAR", "SECRET", "PLASMA", "BLOOD", "SERUM",
+  "CELL_SURFACE", "MEMBRANE", "ECM", "MATRIX",
+  "VESICLE", "EXOSOME", "GRANULE", "LIPOPROTEIN"
+)
+
+# annotate concordant genes
+cand <- both_conc %>%
+  left_join(gocc_by_gene, by = c("gene" = "gene_symbol")) %>%
+  mutate(
+    gocc_terms = ifelse(is.na(gocc_terms), "", gocc_terms),
+    extracellular_flag = str_detect(toupper(gocc_terms), paste(ext_keywords, collapse = "|"))
+  ) %>%
+  mutate(
+    score = abs(log2FC_liver) + abs(log2FC_plasma)
+  ) %>%
+  arrange(desc(extracellular_flag), desc(score))
+
+# Save full concordant annotated table
+write.csv(cand, file.path(tab_dir, "Concordant_genes_annotated_GOCC.csv"), row.names = FALSE)
+
+# Make a "top candidates" shortlist (flagged first, then strongest)
+top_cand <- cand %>% slice_head(n = 20)
+write.csv(top_cand, file.path(tab_dir, "Top20_candidate_hepatokines_GOCCflag.csv"), row.names = FALSE)
+
+top_cand %>% select(gene, log2FC_liver, log2FC_plasma, FDR_liver, FDR_plasma, extracellular_flag) %>% head(15)
+```
+
+## 8.3 Plot top candidates
+
+This plot prioritizes concordant candidates by plasma effect size, which is useful for biomarker style thinking stronger plasma shifts are easier to validate. The extracellular_flag further helps triage proteins likely to be circulating/secreted, strengthening the biological plausibility of liver-driven signals appearing in blood
+```{r}
+
+plot_top <- top_cand %>%
+  mutate(gene = factor(gene, levels = rev(gene)))
+
+p_top <- ggplot(plot_top, aes(x = gene, y = log2FC_plasma, fill = extracellular_flag)) +
+  geom_col() +
+  coord_flip() +
+  theme_bw() +
+  ggtitle("Top concordant candidates (bar = plasma log2FC)") +
+  ylab("Plasma log2FC (ob/ob - WT)") +
+  xlab(NULL)
+
+ggsave(file.path(fig_dir, "Top_candidates_plasma_log2FC.png"), p_top, width = 8, height = 6, dpi = 220)
+p_top
+
+
+```
+
+# 9. Session info
+
+```{r session-info}
+sessionInfo()
+```
+
+---
+
